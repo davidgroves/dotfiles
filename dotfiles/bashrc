@@ -101,6 +101,9 @@ alias ll="ls -laG"
 # Coloured cat output.
 alias ccat='pygmentize -g -O linenos=1'
 
+# Tear down all SSH ControlMaster sessions
+alias sshexit='find ~/.ssh/sockets -type s -print0 2>/dev/null | xargs -0 -I{} ssh -O exit -S {} none'
+
 #############
 # FUNCTIONS #
 #############
@@ -307,27 +310,84 @@ function set_virtualenv() {
   fi
 }
 
+# Time the prompt was drawn, and time the command now running was started.
+# The next prompt turns those into how long the command ran and how long
+# the pause before it was. _awaiting_command is set only after the prompt
+# is ready, so the DEBUG trap stamps the command you typed and not the
+# prompt machinery.
+# Keep an existing stamp when this file is sourced again, so that command
+# still gets a run time. A new shell has neither variable set.
+[[ -v PROMPT_AT ]] || PROMPT_AT=
+[[ -v CMD_START ]] || CMD_START=
+[[ -v _awaiting_command ]] || _awaiting_command=0
+
+# HH:MM:SS.mmm from an EPOCHREALTIME value.
+_prompt_clock() {
+  local now=$1
+  local frac=${now#*.}
+  frac=${frac}000
+  printf '%(%H:%M:%S)T.%s' "${now%.*}" "${frac:0:3}"
+}
+
+# Seconds between two EPOCHREALTIME values, rounded to milliseconds.
+_prompt_elapsed() {
+  local a=$1 b=$2
+  [[ $a == *.* ]] || a="${a}.0"
+  [[ $b == *.* ]] || b="${b}.0"
+  local a_s=${a%.*} a_us=${a#*.}
+  local b_s=${b%.*} b_us=${b#*.}
+  a_us=${a_us}000000
+  b_us=${b_us}000000
+  a_us=${a_us:0:6}
+  b_us=${b_us:0:6}
+  local a_total=$((a_s * 1000000 + 10#$a_us))
+  local b_total=$((b_s * 1000000 + 10#$b_us))
+  local d=$((b_total - a_total))
+  if ((d < 0)); then
+    d=0
+  fi
+  local ms=$(((d + 500) / 1000))
+  printf '%d.%03d' $((ms / 1000)) $((ms % 1000))
+}
+
+# DEBUG fires before every simple command. Stamp the first one after the
+# prompt; later stages of a pipeline leave the stamp where it is.
+_preexec() {
+  if [[ ${_awaiting_command} != 1 ]]; then
+    return 0
+  fi
+  if [[ -n ${COMP_LINE:-} ]]; then
+    return 0
+  fi
+  case ${BASH_COMMAND} in
+    _prompt_command* | _preexec* | _demo_prompt_command*)
+      return 0
+      ;;
+  esac
+  _awaiting_command=0
+  CMD_START=${EPOCHREALTIME}
+  printf '%bstart %s%b\n' "${txtcyn}" "$(_prompt_clock "${CMD_START}")" "${txtrst}"
+  return 0
+}
+
 function _demo_prompt_command() {
     history -a
     PS1="$ "
+    _awaiting_command=0
+    CMD_START=
 }
 
 function _prompt_command() {
   # Get rcode first to prevent it from being overwritten
   RCODE=$?
+  local prompt_at_prev=${PROMPT_AT}
+  local cmd_start_prev=${CMD_START}
+  # Drop the arm before any command substitution. Those run in a subshell
+  # that inherits the DEBUG trap, and would otherwise look like a new command.
+  _awaiting_command=0
 
-  # Write history to disk on command execution. Makes multiterminals sane.
+  # Write history to disk on command execution. Makes multiterminals sane.
   history -a
-
-  # If we are in Warp, ignore all that stuff and just have a simple prompt.
-  if [ "${WARP_HONOR_PS1}" = "0" ] && [ "${UID}" != "0" ]; then
-    export PS1="\n"
-    return 0
-  fi
-  if [ "${WARP_HONOR_PS1}" = "0" ] && [ "${UID}" = "0" ]; then
-    export PS1="# "
-    return 0
-  fi
 
   # If the last command ran okay (return code 0)
   if [ "${RCODE}" -eq 0 ]; then
@@ -366,8 +426,27 @@ function _prompt_command() {
     PS1+="\[$txtcyn\][Venv: \[$txtgrn\]${PYTHON_VIRTUALENV} \[$txtcyn\]]\n"
   fi
 
-  # Third line is the return code of the previous command and the time.
-  PS1+="${RCODEDISPLAY} \t \\] $(tput sgr0)\n"
+  # Ready time is when this prompt is about to be drawn. Run time is from
+  # the previous start line to here, so it matches the two clocks on screen
+  # and includes the work done to build this prompt. Waited is the pause
+  # between the previous prompt and that start line.
+  PROMPT_AT=${EPOCHREALTIME}
+  CMD_START=
+
+  local ready_at ran="" waited=""
+  ready_at=$(_prompt_clock "${PROMPT_AT}")
+  if [[ -n ${cmd_start_prev} && -n ${prompt_at_prev} ]]; then
+    ran=$(_prompt_elapsed "${cmd_start_prev}" "${PROMPT_AT}")
+    waited=$(_prompt_elapsed "${prompt_at_prev}" "${cmd_start_prev}")
+  fi
+
+  # Third line is the return code, when this prompt appeared, and how the
+  # previous command and the pause before it split the time since the last prompt.
+  PS1+="${RCODEDISPLAY} \[${txtcyn}\]ready ${ready_at}\[${txtrst}\]"
+  if [[ -n ${ran} ]]; then
+    PS1+=" \[${txtcyn}\]ran ${ran}s waited ${waited}s\[${txtrst}\]"
+  fi
+  PS1+="\n"
 
   # Final line is the prompt
   if [ $UID -ne 0 ]; then
@@ -375,14 +454,20 @@ function _prompt_command() {
   else
     PS1+="\[$txtred\]$ \[$txtrst\]"
   fi
+
+  # Arm last, once the prompt string is finished.
+  _awaiting_command=1
 }
 
 # Export prompt stuff
 export PS1
 export PROMPT_COMMAND=_prompt_command
 
-# Run this or the first displayed prompt wont look correct.
-_prompt_command
+# Clear any DEBUG trap so sourcing this file again does not time the rest
+# of startup. The trap is installed at the end of this file. The first
+# prompt runs _prompt_command via PROMPT_COMMAND.
+trap - DEBUG
+_awaiting_command=0
 
 function regular_prompt {
     export PROMPT_COMMAND=_prompt_command
@@ -484,9 +569,6 @@ alias codei="code-insiders --enable-features=UseOzonePlatform --ozone-platform=w
 export BUN_INSTALL="$HOME/.bun"
 export PATH=$BUN_INSTALL/bin:$PATH
 
-# Poke Warp
-# printf '\eP$f{"hook": "SourcedRcFileForWarp", "value": { "shell": "bash"}}\x9c'
-
 ### Make CTRL-L clear scrollback
 bind -x '"\C-l": clear;'
 
@@ -547,10 +629,6 @@ if command -v batcat &>/dev/null; then
   alias bat=batcat
 fi
 
-if ! command -v cursor &>/dev/null && [ -x /opt/cursor.appimage ]; then
-  alias cursor=/opt/cursor.appimage
-fi
-
 # Toolcheck. Checks if the tools needed are installed.
 
 function toolcheck {
@@ -591,3 +669,23 @@ fi
 [ -s "$HOME/.config/envman/load.sh" ] && source "$HOME/.config/envman/load.sh"
 
 . "$HOME/.local/bin/env"
+
+# >>> railway initialize >>>
+source "$HOME/.railway/env"
+# <<< railway initialize <<<
+
+
+# >>> gddy completion (managed) >>>
+source "/home/dwg/.local/share/bash-completion/completions/gddy"
+# <<< gddy completion (managed) <<<
+
+# .NET SDK (Pumpkin TD / Godot)
+export DOTNET_ROOT="$HOME/.dotnet"
+export PATH="$DOTNET_ROOT:$PATH"
+
+# Arm the command timer only after startup has finished. The DEBUG trap
+# would otherwise treat the rest of this file as a command.
+_awaiting_command=0
+trap '_preexec' DEBUG
+# dwg-dnssec-signer autocomplete
+source "/home/dwg/.local/share/bash-completion/completions/dwg-dnssec-signer"
