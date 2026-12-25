@@ -313,8 +313,8 @@ function set_virtualenv() {
 # Time the prompt was drawn, and time the command now running was started.
 # The next prompt turns those into how long the command ran and how long
 # the pause before it was. _awaiting_command is set only after the prompt
-# is ready, so the DEBUG trap stamps the command you typed and not the
-# prompt machinery.
+# is ready, so the DEBUG trap stamps the command you typed. Prompt hooks
+# that run after this file still leave that stamp for the submitted command.
 # Keep an existing stamp when this file is sourced again, so that command
 # still gets a run time. A new shell has neither variable set.
 [[ -v PROMPT_AT ]] || PROMPT_AT=
@@ -350,6 +350,27 @@ _prompt_elapsed() {
   printf '%d.%03d' $((ms / 1000)) $((ms % 1000))
 }
 
+# True when DEBUG is looking at prompt machinery rather than the command
+# the user just submitted. Login shells keep extra PROMPT_COMMAND hooks
+# after ours (systemd OSC context, VTE), and those run once the prompt
+# timer is armed.
+_is_prompt_hook() {
+  local cmd=${1-} hook hook_name
+  case ${cmd} in
+    _prompt_command* | _preexec* | _demo_prompt_command* | _is_prompt_hook*)
+      return 0
+      ;;
+  esac
+  for hook in "${PROMPT_COMMAND[@]}"; do
+    [[ -n ${hook} ]] || continue
+    hook_name=${hook%% *}
+    if [[ ${cmd} == "${hook}" || ${cmd} == "${hook_name}" || ${cmd} == "${hook_name} "* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # DEBUG fires before every simple command. Stamp the first one after the
 # prompt; later stages of a pipeline leave the stamp where it is.
 _preexec() {
@@ -359,14 +380,11 @@ _preexec() {
   if [[ -n ${COMP_LINE:-} ]]; then
     return 0
   fi
-  case ${BASH_COMMAND} in
-    _prompt_command* | _preexec* | _demo_prompt_command*)
-      return 0
-      ;;
-  esac
+  if _is_prompt_hook "${BASH_COMMAND}"; then
+    return 0
+  fi
   _awaiting_command=0
   CMD_START=${EPOCHREALTIME}
-  printf '%bstart %s%b\n' "${txtcyn}" "$(_prompt_clock "${CMD_START}")" "${txtrst}"
   return 0
 }
 
@@ -427,9 +445,9 @@ function _prompt_command() {
   fi
 
   # Ready time is when this prompt is about to be drawn. Run time is from
-  # the previous start line to here, so it matches the two clocks on screen
-  # and includes the work done to build this prompt. Waited is the pause
-  # between the previous prompt and that start line.
+  # when the previous command started to here, and includes the work done
+  # to build this prompt. Waited is the pause between the previous prompt
+  # and that command start.
   PROMPT_AT=${EPOCHREALTIME}
   CMD_START=
 
