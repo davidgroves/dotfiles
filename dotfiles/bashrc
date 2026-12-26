@@ -8,6 +8,17 @@
 # - https://github.com/jondavidjohn/dotfiles
 # - https://gist.github.com/insin/1425703
 
+# Session SSH agent (systemd user socket). Needed even in non-interactive shells.
+if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+  _ssh_runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [[ -S "${_ssh_runtime}/gcr/ssh" ]]; then
+    export SSH_AUTH_SOCK="${_ssh_runtime}/gcr/ssh"
+  elif [[ -S "${_ssh_runtime}/openssh_agent" ]]; then
+    export SSH_AUTH_SOCK="${_ssh_runtime}/openssh_agent"
+  fi
+  unset _ssh_runtime
+fi
+
 # If not running interactively, don't do anything and return early
 [[ $- == *i* ]] || return
 
@@ -315,6 +326,8 @@ function set_virtualenv() {
 # the pause before it was. _awaiting_command is set only after the prompt
 # is ready, so the DEBUG trap stamps the command you typed. Prompt hooks
 # that run after this file still leave that stamp for the submitted command.
+# Ghostty shell integration rewrites PROMPT_COMMAND into one string and
+# runs __ghostty_hook after the timer is armed, so that hook is ignored too.
 # Keep an existing stamp when this file is sourced again, so that command
 # still gets a run time. A new shell has neither variable set.
 [[ -v PROMPT_AT ]] || PROMPT_AT=
@@ -353,20 +366,51 @@ _prompt_elapsed() {
 # True when DEBUG is looking at prompt machinery rather than the command
 # the user just submitted. Login shells keep extra PROMPT_COMMAND hooks
 # after ours (systemd OSC context, VTE), and those run once the prompt
-# timer is armed.
+# timer is armed. Ghostty does the same, and on a scalar PROMPT_COMMAND
+# it also runs status-restore commands before the next prompt is built.
 _is_prompt_hook() {
-  local cmd=${1-} hook hook_name
+  local cmd=${1-} hook hook_name piece rest
   case ${cmd} in
     _prompt_command* | _preexec* | _demo_prompt_command* | _is_prompt_hook*)
+      return 0
+      ;;
+    __ghostty_* | __systemd_osc_context_* | __vte_* | __bp_*)
+      return 0
+      ;;
+    __ghostty_status=* | 'builtin declare -F __ghostty_restore_status'*)
       return 0
       ;;
   esac
   for hook in "${PROMPT_COMMAND[@]}"; do
     [[ -n ${hook} ]] || continue
-    hook_name=${hook%% *}
-    if [[ ${cmd} == "${hook}" || ${cmd} == "${hook_name}" || ${cmd} == "${hook_name} "* ]]; then
-      return 0
-    fi
+    rest=${hook}
+    while [[ -n ${rest} ]]; do
+      if [[ ${rest} == *$'\n'* ]]; then
+        piece=${rest%%$'\n'*}
+        rest=${rest#*$'\n'}
+      elif [[ ${rest} == *';'* ]]; then
+        piece=${rest%%;*}
+        rest=${rest#*;}
+      else
+        piece=${rest}
+        rest=
+      fi
+      piece=${piece#"${piece%%[![:space:]]*}"}
+      piece=${piece%"${piece##*[![:space:]]}"}
+      [[ -n ${piece} ]] || continue
+      hook_name=${piece%% *}
+      case ${hook_name} in
+        if | then | else | elif | do | while | until | '!' | '{')
+          piece=${piece#"${hook_name}"}
+          piece=${piece#"${piece%%[![:space:]]*}"}
+          hook_name=${piece%% *}
+          ;;
+      esac
+      [[ -n ${piece} ]] || continue
+      if [[ ${cmd} == "${piece}" || ${cmd} == "${hook_name}" || ${cmd} == "${hook_name} "* ]]; then
+        return 0
+      fi
+    done
   done
   return 1
 }
@@ -523,31 +567,6 @@ fi
 # Not sure why this needs to go at the bottom, but this is often overwritten on
 # Debian based systems if it is not here.
 alias ls='ls --color=auto'
-
-# SSH Agent
-SSH_ENV="$HOME/.ssh/agent-environment"
-
-function start_agent {
-  echo "Initialising new SSH agent..."
-  /usr/bin/ssh-agent | sed 's/^echo/#echo/' >"${SSH_ENV}"
-  echo succeeded
-  chmod 600 "${SSH_ENV}"
-  . "${SSH_ENV}" >/dev/null
-  /usr/bin/ssh-add
-}
-
-# Source SSH settings, if applicable
-# if [ -f "${SSH_ENV}" ]; then
-#     . "${SSH_ENV}" > /dev/null
-#     #ps ${SSH_AGENT_PID} doesn't work under cywgin
-#     ps -ef | grep ${SSH_AGENT_PID} | grep ssh-agent$ > /dev/null || {
-#         echo Would start agent.
-#         # start_agent;
-#     }
-# else
-#     echo Would start agent.
-#     # start_agent;
-# fi
 
 # Source rust environment if it exists
 if [ -f "${HOME}/.cargo/env" ]; then
